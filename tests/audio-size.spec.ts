@@ -1,50 +1,52 @@
-/**
- * Regression test for #4: captured WAV must not grow with silence or with
- * the number of AudioContexts on the page.
- *
- * Chromium runs with --mute-audio so nothing is played on the host; the
- * Web Audio graph (and our tap) still processes samples.
- */
-import fs from "node:fs";
-import path from "node:path";
-import { test, expect, chromium } from "@playwright/test";
-import { applyHud } from "../src/setup.js";
+/** Offline Web Audio graph fixture: no browser or output device is used. */
+import { runInNewContext } from "node:vm";
+import { test, expect } from "@playwright/test";
+import { generateAudioCaptureScript } from "../src/audio-capture.js";
 
-// 5 AudioContexts, each beeping for 200ms, then silence.
-const HTML = `<!DOCTYPE html><html><body><h1>Audio size</h1><script>
-  for (let i = 0; i < 5; i++) {
-    const ctx = new AudioContext();
-    ctx.resume();
-    const osc = ctx.createOscillator();
-    osc.frequency.value = 440 + i * 110;
-    osc.connect(ctx.destination);
-    osc.start();
-    setTimeout(() => osc.stop(), 200);
+test("audio tap forwards signal, skips silence, and preserves both channels", () => {
+  const sent: { samples: number[]; rate: number }[] = [];
+  const processors: any[] = [];
+  class AudioNode {
+    connect(destination: unknown) { return destination; }
+    disconnect() {}
   }
-</script></body></html>`;
-
-test.skip(!!process.env.CI, "Audio capture requires real Chromium with audio support");
-
-test("captured audio skips silence and stays small", async () => {
-  const audioPath = path.join("tmp", "test-audio-size.wav");
-  const browser = await chromium.launch({
-    args: ["--mute-audio", "--autoplay-policy=no-user-gesture-required"],
-  });
-  const ctx = await browser.newContext();
-  const writer = await applyHud(ctx, { cursor: false, keyboard: false, actionDelay: 0, audio: audioPath });
-  const page = await ctx.newPage();
-  await page.setContent(HTML);
-  await page.waitForTimeout(6000);
-
-  const capturedSec = writer!.totalSamples / 2 / writer!.rate;
-  console.log(`captured ${capturedSec.toFixed(2)}s of samples over ~6s wall clock`);
-  await ctx.close();
-  await browser.close();
-
-  const size = fs.statSync(audioPath).size;
-  console.log(`wav size ${(size / 1024).toFixed(0)} KB`);
-  // 5 contexts × 6s of continuous taps would be ~30s of samples; only the
-  // ~0.2s beeps (plus one ScriptProcessor buffer of tail each) should be sent.
-  expect(capturedSec).toBeLessThan(2);
-  fs.unlinkSync(audioPath);
+  class AudioDestinationNode extends AudioNode {
+    constructor(public context: unknown) { super(); }
+  }
+  class HTMLMediaElement { play() { return Promise.resolve(); } }
+  const window = { __qaHudAudioChunk: (samples: number[], rate: number) => sent.push({ samples, rate }) };
+  runInNewContext(generateAudioCaptureScript(), { window, AudioNode, AudioDestinationNode, HTMLMediaElement });
+  for (let index = 0; index < 5; index++) {
+    const context = {
+      sampleRate: 24000, state: "running",
+      createGain: () => new AudioNode(),
+      createScriptProcessor: () => {
+        const processor = new AudioNode();
+        processors.push(processor);
+        return processor;
+      },
+    };
+    new AudioNode().connect(new AudioDestinationNode(context));
+  }
+  const process = (processor: any, leftValue: number, rightValue: number) => {
+    const input = [new Float32Array(4096).fill(leftValue), new Float32Array(4096).fill(rightValue)];
+    const output = [new Float32Array(4096), new Float32Array(4096)];
+    processor.onaudioprocess({
+      inputBuffer: { numberOfChannels: 2, getChannelData: (channel: number) => input[channel] },
+      outputBuffer: { numberOfChannels: 2, getChannelData: (channel: number) => output[channel] },
+    });
+    expect(Array.from(output[0])).toEqual(Array.from(input[0]));
+    expect(Array.from(output[1])).toEqual(Array.from(input[1]));
+  };
+  for (const processor of processors) {
+    process(processor, 0.25, -0.5);
+    for (let index = 0; index < 64; index++) process(processor, 0, 0);
+    process(processor, 0.00001, -0.00001);
+  }
+  expect(sent).toHaveLength(5);
+  expect(sent.every((chunk) => chunk.rate === 24000 && chunk.samples.length === 8192)).toBe(true);
+  expect(sent[0].samples.slice(0, 4)).toEqual([0.25, -0.5, 0.25, -0.5]);
+  process(processors[0], 0, 0.5);
+  expect(sent).toHaveLength(6);
+  expect(sent[5].samples.slice(0, 2)).toEqual([0, 0.5]);
 });
