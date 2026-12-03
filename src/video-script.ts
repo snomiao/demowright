@@ -793,19 +793,27 @@ export function createVideoScript(): VideoScriptImpl {
   return new VideoScriptImpl();
 }
 
-// WeakMap to track load handlers so hideTitleCard can unregister them
-const titleCardHandlers = new WeakMap<Page, () => void>();
+type PersistentCard = { version: number; text?: string; subtitle?: string; background?: string };
+const titleCards = new WeakMap<Page, { card: PersistentCard; ready: Promise<void> }>();
 
 // Browser-side injection function (serialized via page.evaluate)
-function injectTitleCard([t, sub, bgVal]: [string, string | undefined, string]) {
+function injectTitleCard(card: PersistentCard) {
+  const state = window as typeof window & { __demowrightCardVersion?: number };
+  if ((state.__demowrightCardVersion ?? -1) > card.version) return;
+  state.__demowrightCardVersion = card.version;
   document.getElementById("qa-vs-card-persistent")?.remove();
+  if (card.text === undefined) return;
+
+  const attach = () => {
+    if (state.__demowrightCardVersion !== card.version) return true;
+    if (!document.documentElement) return false;
 
   const overlay = document.createElement("div");
   overlay.id = "qa-vs-card-persistent";
   overlay.style.cssText = [
     "position:fixed",
     "inset:0",
-    `background:${bgVal}`,
+    `background:${card.background}`,
     "display:flex",
     "flex-direction:column",
     "align-items:center",
@@ -815,18 +823,38 @@ function injectTitleCard([t, sub, bgVal]: [string, string | undefined, string]) 
   ].join(";");
 
   const h = document.createElement("div");
-  h.textContent = t;
+  h.textContent = card.text!;
   h.style.cssText = "font-family:'Segoe UI',system-ui,sans-serif;font-size:48px;font-weight:800;color:#fff;text-align:center;max-width:80vw;line-height:1.2;text-shadow:0 2px 20px rgba(0,0,0,0.5);";
   overlay.appendChild(h);
 
-  if (sub) {
+  if (card.subtitle) {
     const s = document.createElement("div");
-    s.textContent = sub;
+    s.textContent = card.subtitle;
     s.style.cssText = "font-family:'Segoe UI',system-ui,sans-serif;font-size:22px;font-weight:400;color:rgba(255,255,255,0.7);margin-top:16px;text-align:center;max-width:70vw;";
     overlay.appendChild(s);
   }
 
-  document.body.appendChild(overlay);
+  document.documentElement.appendChild(overlay);
+  return true;
+  };
+  if (!attach()) {
+    const observer = new MutationObserver(() => {
+      if (attach()) observer.disconnect();
+    });
+    observer.observe(document, { childList: true, subtree: true });
+  }
+}
+
+async function waitForTitleCard(update: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      update.catch(() => {}),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 1000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -839,42 +867,31 @@ export async function showTitleCard(
   text: string,
   opts?: { subtitle?: string; background?: string },
 ): Promise<void> {
-  const bg = opts?.background ?? DEFAULT_BG;
-  const args: [string, string | undefined, string] = [text, opts?.subtitle, bg];
-
-  // Remove any previous handler before registering a new one
-  const prev = titleCardHandlers.get(page);
-  if (prev) page.off("load", prev);
-
-  // Re-inject the card after every navigation
-  const onLoad = () => {
-    page.evaluate(injectTitleCard, args).catch(() => {});
-  };
-  titleCardHandlers.set(page, onLoad);
-  page.on("load", onLoad);
-
-  // Inject immediately (non-blocking — avoids hanging on slow pages)
-  page.evaluate(injectTitleCard, args).catch(() => {});
+  if (page.isClosed()) return;
+  let entry = titleCards.get(page);
+  if (!entry) {
+    entry = { card: { version: 0 }, ready: Promise.resolve() };
+    titleCards.set(page, entry);
+    const current = entry;
+    current.ready = (async () => {
+      await page.exposeBinding("__demowrightTitleCard", () => current.card);
+      // The binding returns current page state on each document, including
+      // cross-origin navigations. Hidden cards therefore stay hidden.
+      await page.addInitScript({ content: `void window.__demowrightTitleCard().then(${injectTitleCard.toString()}).catch(() => {});` });
+    })();
+  }
+  entry.card = { version: entry.card.version + 1, text, subtitle: opts?.subtitle, background: opts?.background ?? DEFAULT_BG };
+  const current = entry;
+  await waitForTitleCard(current.ready.then(() => page.evaluate(injectTitleCard, current.card)));
 }
 
 /**
  * Remove the persistent title card overlay shown by `showTitleCard()`.
  */
 export async function hideTitleCard(page: Page): Promise<void> {
-  // Stop re-injecting on future navigations
-  const handler = titleCardHandlers.get(page);
-  if (handler) {
-    page.off("load", handler);
-    titleCardHandlers.delete(page);
-  }
-
+  const entry = titleCards.get(page);
+  if (!entry) return;
+  entry.card = { version: entry.card.version + 1 };
   if (page.isClosed()) return;
-
-  try {
-    await page.evaluate(() => {
-      document.getElementById("qa-vs-card-persistent")?.remove();
-    });
-  } catch {
-    // Best-effort cleanup: page may have closed, crashed, or navigated.
-  }
+  await waitForTitleCard(entry.ready.then(() => page.evaluate(injectTitleCard, entry.card)));
 }
