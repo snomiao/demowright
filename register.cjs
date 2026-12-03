@@ -79,7 +79,14 @@ if (process.env.QA_HUD === "0") {
     } catch {}
     try {
       if (!applyHudCache) {
-        const mod = await import("./src/setup.ts");
+        // Published packages contain dist/, while source checkouts can run
+        // without a build. Do not require unpublished TypeScript at runtime.
+        const { existsSync } = require("node:fs");
+        const { join } = require("node:path");
+        const { pathToFileURL } = require("node:url");
+        const builtSetup = join(__dirname, "dist", "setup.mjs");
+        const setupPath = existsSync(builtSetup) ? builtSetup : join(__dirname, "src", "setup.ts");
+        const mod = await import(pathToFileURL(setupPath).href);
         applyHudCache = mod.applyHud;
       }
       const ttsUrl = process.env.QA_HUD_TTS || false;
